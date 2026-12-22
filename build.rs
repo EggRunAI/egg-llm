@@ -1,6 +1,6 @@
-// Link the in-process app against the prebuilt llama.cpp Vulkan runtime.
+// Link the in-process app against the llama.cpp runtime built by build.sh.
 // libllama re-exports the ggml backend loader; the ggml backend .so's
-// (incl. libggml-vulkan.so) are resolved at runtime via the rpath below.
+// (incl. libggml-virtgpu.so) are resolved at runtime via the rpath below.
 use std::env;
 
 fn main() {
@@ -14,7 +14,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={libdir}");
     println!("cargo:rustc-link-lib=dylib=llama");
-    // ggml_backend_load_all (registers the Vulkan backend) is exported by libggml.
+    // ggml_backend_load_all (registers the ggml-virtgpu backend) is exported by libggml.
     println!("cargo:rustc-link-lib=dylib=ggml");
 
     // The linker is the default system `cc` (see .cargo/config.toml), so wrap

@@ -1,7 +1,8 @@
 //! egg-llm — interactive, streaming chat for in-VM GPU LLM inference.
 //!
-//! Same engine as `llm-infer`: links `libllama` (the prebuilt Vulkan build) via
-//! FFI and runs the model in-process with every layer on the GPU. This binary
+//! Same engine as `llm-infer`: links `libllama` (llama.cpp built with the
+//! ggml-virtgpu backend) via FFI and runs the model in-process with every layer
+//! on the host's GPU. This binary
 //! adds a multi-turn chat loop that **streams tokens live** as they generate.
 //!
 //! Pure std — no external crates. Raw terminal handling is done with `stty`
@@ -110,6 +111,10 @@ extern "C" {
     fn ggml_backend_load_all_from_path(dir_path: *const c_char);
     fn llama_backend_init();
     fn llama_backend_free();
+    fn llama_log_set(
+        log_callback: Option<unsafe extern "C" fn(level: c_int, text: *const c_char, user_data: *mut c_void)>,
+        user_data: *mut c_void,
+    );
 
     fn llama_model_default_params() -> ModelParams;
     fn llama_context_default_params() -> ContextParams;
@@ -165,6 +170,11 @@ extern "C" {
     fn llama_sampler_init_dist(seed: u32) -> *mut Sampler;
     fn llama_sampler_sample(smpl: *mut Sampler, ctx: *mut Context, idx: c_int) -> LlamaToken;
 }
+
+/// llama.cpp and ggml report every graph they reserve on stderr, which lands
+/// in the middle of the conversation. The chat drops those lines; set
+/// LLM_VERBOSE=1 to see them.
+unsafe extern "C" fn quiet_log(_level: c_int, _text: *const c_char, _user_data: *mut c_void) {}
 
 // ---- tiny ANSI helpers ----
 const DIM: &str = "\x1b[2m";
@@ -265,6 +275,9 @@ fn main() {
     ensure_model(&model_path);
 
     unsafe {
+        if std::env::var_os("LLM_VERBOSE").is_none() {
+            llama_log_set(Some(quiet_log), std::ptr::null_mut());
+        }
         let lib_dir = std::env::var("LLM_LIB_DIR")
             .unwrap_or_else(|_| env!("LLM_LIB_DIR_DEFAULT").to_string());
         let lib_dir_c = CString::new(lib_dir).unwrap();
@@ -434,25 +447,30 @@ fn main() {
     }
 }
 
-/// Read one line from stdin in raw mode, echoing printable chars and handling
+/// Read one line from stdin in raw mode, echoing what is typed and handling
 /// Backspace. Returns None on EOF (Ctrl-D) or read error.
+///
+/// The line is kept as bytes: a character outside ASCII arrives as several,
+/// and the terminal draws it once they are all echoed. Taking each byte for a
+/// character of its own (as this did) turned "é" into two wrong ones.
 fn read_line() -> Option<String> {
     let _raw = RawTty::enable();
     let mut stdin = std::io::stdin().lock();
-    let mut buf = String::new();
+    let mut buf: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
+    let line = |buf: &[u8]| String::from_utf8_lossy(buf).into_owned();
     loop {
         if stdin.read(&mut byte).ok()? == 0 {
-            return if buf.is_empty() { None } else { Some(buf) };
+            return if buf.is_empty() { None } else { Some(line(&buf)) };
         }
         match byte[0] {
             b'\n' | b'\r' => {
                 println!();
-                return Some(buf);
+                return Some(line(&buf));
             }
             4 => {
                 // Ctrl-D
-                return if buf.is_empty() { None } else { Some(buf) };
+                return if buf.is_empty() { None } else { Some(line(&buf)) };
             }
             3 => {
                 // Ctrl-C
@@ -460,17 +478,25 @@ fn read_line() -> Option<String> {
                 std::process::exit(0);
             }
             8 | 127 => {
-                // Backspace / DEL
-                if buf.pop().is_some() {
+                // Backspace / DEL: one character, which may be several bytes
+                // (its continuation bytes are 0b10xxxxxx).
+                if !buf.is_empty() {
+                    while buf.last().is_some_and(|b| b & 0xC0 == 0x80) {
+                        buf.pop();
+                    }
+                    buf.pop();
                     print!("\x08 \x08");
                     flush();
                 }
             }
             b if b >= 0x20 => {
-                let c = b as char;
-                buf.push(c);
-                print!("{c}");
-                flush();
+                buf.push(b);
+                let mut out = std::io::stdout();
+                let _ = out.write_all(&[b]);
+                // Draw once the character is whole.
+                if std::str::from_utf8(&buf).is_ok() {
+                    let _ = out.flush();
+                }
             }
             _ => {}
         }
@@ -508,7 +534,7 @@ unsafe fn apply_chat_template(model: *const Model, history: &[(String, String)],
                 tmpl,
                 msgs.as_ptr(),
                 msgs.len(),
-                true,
+                add_ass,
                 buf.as_mut_ptr() as *mut c_char,
                 buf.len() as c_int,
             );

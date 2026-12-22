@@ -1,12 +1,15 @@
-//! llm-infer — in-process GPU LLM inference on the Apple M5 Max, in Rust.
+//! llm-infer — in-process LLM inference on the host Mac's GPU, from inside an
+//! egg, in Rust.
 //!
-//! No server, no HTTP. This binary links `libllama.so` (the prebuilt llama.cpp
-//! Vulkan build) directly via FFI and runs the model inside the process. With
-//! `n_gpu_layers = 99` every transformer layer is offloaded to the GPU, which on
-//! this VM is the Apple M5 Max exposed through Virtio-GPU Venus / Vulkan.
+//! No server, no HTTP. This binary links `libllama.so` (llama.cpp built with
+//! the ggml-virtgpu backend) directly via FFI and runs the model inside the
+//! process. With `n_gpu_layers = 99` every layer is computed on the host's GPU:
+//! the backend sends each compute graph over the egg's virtio-gpu device (API
+//! Remoting, capability set 10) to ggml-metal in the runner.
 //!
-//! This milestone: take a prompt, run it through the model's chat template,
-//! generate the full reply, and print it once (no streaming yet). A TUI comes next.
+//! It takes a prompt, runs it through the model's chat template, generates the
+//! full reply and prints it once. `--self-test` checks that the backend really
+//! computes. The streaming chat is `egg-llm` (src/bin/egg-llm.rs).
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::time::Instant;
@@ -220,18 +223,23 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    // The compute capability set of the egg's GPU device, as egg-llm selects
+    // it. Without this the backend tries the graphics one, gets no answer and
+    // the process aborts: run by hand, this program used to do exactly that.
+    std::env::set_var("GGML_REMOTING_USE_APIR_CAPSET", "1");
+
     let args = parse_args();
 
-    eprintln!("╭─ llm-infer (in-process FFI → libllama → Vulkan/M5 Max)");
+    eprintln!("╭─ llm-infer (in-process FFI → libllama → ggml-virtgpu → the host GPU)");
     eprintln!("│  model      : {}", args.model);
     eprintln!("│  gpu layers : {}", args.n_gpu_layers);
     eprintln!("│  context    : {}", args.n_ctx);
     eprintln!("╰─ prompt     : {:?}", args.prompt);
 
     unsafe {
-        // Register the ggml backends (incl. Vulkan) from the prebuilt lib dir,
+        // Register the ggml backends (incl. ggml-virtgpu) from the lib dir,
         // then init llama. The default loader searches near the exe/CWD, so we
-        // give it the explicit directory where libggml-vulkan.so lives.
+        // give it the explicit directory where the backend libraries live.
         let lib_dir = std::env::var("LLM_LIB_DIR")
             .unwrap_or_else(|_| env!("LLM_LIB_DIR_DEFAULT").to_string());
         let lib_dir_c = CString::new(lib_dir.clone()).unwrap();
@@ -256,10 +264,10 @@ fn main() {
 
         // ---- backend correctness self-test ----
         // A working backend's next-token prediction depends on the prompt; a
-        // miscomputing one (e.g. the Virtio-GPU Venus passthrough on this VM,
-        // which returns constant garbage logits) predicts the SAME first token
-        // no matter what you ask it. Probe with three prompts that have wildly
-        // different correct continuations and assert the predictions diverge.
+        // miscomputing one (the Venus passthrough did this in early bring-up:
+        // constant garbage logits) predicts the SAME first token no matter
+        // what you ask it. Probe with three prompts that have wildly different
+        // correct continuations and assert the predictions diverge.
         if args.self_test {
             let ok = run_self_test(model, vocab, args.n_gpu_layers);
             llama_model_free(model);
@@ -339,7 +347,7 @@ fn main() {
         eprintln!("\n╭─ done");
         eprintln!("│  generated  : {n_decoded} tokens in {gen_s:.2} s");
         eprintln!("│  throughput : {tps:.1} tok/s");
-        eprintln!("╰─ backend    : Vulkan / Virtio-GPU Venus (Apple M5 Max)");
+        eprintln!("╰─ backend    : ggml-virtgpu (API Remoting) → ggml-metal on the host GPU");
 
         // ---- cleanup ----
         llama_sampler_free(smpl);
@@ -349,69 +357,83 @@ fn main() {
     }
 }
 
-/// Greedily predict the first response token for `prompt` in a fresh context.
-/// Returns the token id and its decoded text. A fresh context per probe keeps
-/// the KV cache from leaking state between probes.
-unsafe fn first_token(model: *mut Model, vocab: *const Vocab, prompt: &str) -> (LlamaToken, String) {
+/// How many tokens of each probe's answer the self-test compares. One is not
+/// enough: a model that thinks before it answers (Qwen3) opens every reply
+/// with the same `<think>` token whatever it was asked, and a correct backend
+/// failed the test. A dozen tokens in, the replies have parted.
+const PROBE_TOKENS: usize = 12;
+
+/// Greedily predict the first `PROBE_TOKENS` response tokens for `prompt` in a
+/// fresh context. Returns the token ids and their decoded text; a single -1
+/// when the context, the prompt or a decode failed. A fresh context per probe
+/// keeps the KV cache from leaking state between probes.
+unsafe fn first_tokens(model: *mut Model, vocab: *const Vocab, prompt: &str) -> (Vec<LlamaToken>, String) {
     let mut cparams = llama_context_default_params();
     cparams.n_ctx = 512;
     cparams.n_batch = 512;
     let ctx = llama_init_from_model(model, cparams);
     if ctx.is_null() {
-        return (-1, String::from("<ctx-failed>"));
+        return (vec![-1], String::from("<ctx-failed>"));
     }
     let smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
 
     let formatted = apply_chat_template(model, prompt);
-    let mut toks = tokenize(vocab, &formatted, true);
-    let tok = if toks.is_empty() {
-        -1
-    } else {
-        let batch = llama_batch_get_one(toks.as_mut_ptr(), toks.len() as c_int);
+    let mut cur = tokenize(vocab, &formatted, true);
+    let mut out: Vec<LlamaToken> = Vec::new();
+    let mut text: Vec<u8> = Vec::new();
+    if cur.is_empty() {
+        out.push(-1);
+    }
+    while !cur.is_empty() && out.len() < PROBE_TOKENS {
+        let batch = llama_batch_get_one(cur.as_mut_ptr(), cur.len() as c_int);
         if llama_decode(ctx, batch) != 0 {
-            -1
-        } else {
-            llama_sampler_sample(smpl, ctx, -1)
+            out = vec![-1];
+            break;
         }
-    };
-    let piece = String::from_utf8_lossy(&token_to_piece(vocab, tok)).into_owned();
+        let tok = llama_sampler_sample(smpl, ctx, -1);
+        if llama_vocab_is_eog(vocab, tok) {
+            break;
+        }
+        out.push(tok);
+        text.extend_from_slice(&token_to_piece_special(vocab, tok));
+        cur = vec![tok];
+    }
 
     llama_sampler_free(smpl);
     llama_free(ctx);
-    (tok, piece)
+    (out, String::from_utf8_lossy(&text).replace('\n', " "))
 }
 
 /// Verify the active backend actually computes: greedily decode three prompts
-/// with distinct correct answers and check the predicted first tokens diverge.
-/// Returns true on PASS. See FOR_HYPERVISOR.md for why this catches the Venus
-/// passthrough bug (constant, prompt-independent logits).
+/// with distinct correct answers and check that the replies' openings diverge.
+/// Returns true on PASS. It catches a backend that answers without computing
+/// (constant, prompt-independent logits).
 unsafe fn run_self_test(model: *mut Model, vocab: *const Vocab, n_gpu_layers: i32) -> bool {
     let probes = [
         "The capital of France is",
         "2 + 2 =",
         "Write a haiku about the ocean.",
     ];
-    eprintln!("\n╭─ backend self-test (greedy, {} probes, ngl={})", probes.len(), n_gpu_layers);
-    let mut results: Vec<(LlamaToken, String)> = Vec::new();
+    eprintln!("\n╭─ backend self-test (greedy, {} probes, {} tokens each, ngl={})", probes.len(), PROBE_TOKENS, n_gpu_layers);
+    let mut results: Vec<(Vec<LlamaToken>, String)> = Vec::new();
     for p in probes {
-        let (tok, piece) = first_token(model, vocab, p);
-        eprintln!("│  {:<34} → token {:>6}  {:?}", format!("{:?}", p), tok, piece);
-        results.push((tok, piece));
+        let (toks, text) = first_tokens(model, vocab, p);
+        eprintln!("│  {:<34} → {:?}", format!("{:?}", p), text);
+        results.push((toks, text));
     }
 
-    let distinct: std::collections::BTreeSet<LlamaToken> = results.iter().map(|(t, _)| *t).collect();
-    let pass = distinct.len() > 1 && !results.iter().any(|(t, _)| *t < 0);
+    let distinct: std::collections::BTreeSet<&Vec<LlamaToken>> = results.iter().map(|(t, _)| t).collect();
+    let failed = results.iter().any(|(t, _)| t.is_empty() || t.contains(&-1));
+    let pass = distinct.len() > 1 && !failed;
 
     if pass {
         eprintln!("╰─ PASS ✅  predictions are prompt-dependent — backend computes correctly");
     } else if distinct.len() == 1 {
-        eprintln!("╰─ FAIL ❌  identical prediction for every prompt — backend returns");
-        eprintln!("            constant/garbage logits (the Venus/Vulkan passthrough bug).");
-        eprintln!("            See FOR_HYPERVISOR.md. Workaround: GGML_VK_VISIBLE_DEVICES");
-        eprintln!("            selecting llvmpipe, or run CPU-only without libggml-vulkan.so.");
+        eprintln!("╰─ FAIL ❌  identical prediction for every prompt — the backend returns");
+        eprintln!("            constant or garbage logits: it answers without computing.");
     } else {
-        eprintln!("╰─ FAIL ❌  decode/sampling error during probe (negative token id)");
+        eprintln!("╰─ FAIL ❌  a probe could not be decoded, or the model answered nothing");
     }
     pass
 }
@@ -477,6 +499,17 @@ unsafe fn tokenize(vocab: *const Vocab, text: &str, add_special: bool) -> Vec<Ll
     );
     toks.truncate(got.max(0) as usize);
     toks
+}
+
+/// A token's text with special tokens (`<think>`) written out, for the
+/// self-test's report: the plain form prints them as nothing.
+unsafe fn token_to_piece_special(vocab: *const Vocab, token: LlamaToken) -> Vec<u8> {
+    let mut buf = [0i8; 256];
+    let n = llama_token_to_piece(vocab, token, buf.as_mut_ptr() as *mut c_char, buf.len() as c_int, 0, true);
+    if n <= 0 {
+        return Vec::new();
+    }
+    buf[..n as usize].iter().map(|&b| b as u8).collect()
 }
 
 unsafe fn token_to_piece(vocab: *const Vocab, token: LlamaToken) -> Vec<u8> {

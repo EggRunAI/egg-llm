@@ -5,49 +5,63 @@
 <h1 align="center">Egg LLM</h1>
 
 <p align="center">
-  Real, GPU-accelerated LLM inference <b>inside a hardware-isolated VM</b>, on the
-  host <b>Apple GPU</b> — driven from inside the egg.
+  A language model running <b>inside an egg</b>, computed on the <b>Mac's own GPU</b>,
+  and driven from inside the egg.
 </p>
 
-## Where this runs — [egg](https://github.com/EggRunAI/egg-downloads)
+## Where this runs
 
-This VM runs under **egg** (the EggRun hypervisor): Apple **Hypervisor.framework**,
-in **userspace**, **no daemon**. An "egg" is a hardware-isolated VM — EggRun is a
-Docker competitor that uses VMs instead of a shared kernel: *Containers share a
-kernel. Eggs don't.*
+An **egg** is a complete computer as a file: a full operating system with its own kernel in
+a hardware-isolated virtual machine, run by [Egg Run](https://eggrun.ai) on Apple silicon.
+Egg LLM runs in a Linux egg and chats with a model whose computation happens on the Mac's
+GPU.
 
-- **Guest:** aarch64 Ubuntu (this VM).
-- **Host:** Apple Silicon (M5 Max), macOS, running `egg`.
-- **GPU:** the real host Apple GPU, reached from the guest over **virtio-gpu**.
+- **Guest:** aarch64 Ubuntu or Debian, with `GPU virgl` in its Eggfile.
+- **Host:** an Apple silicon Mac running Egg Run.
+- **Path:** llama.cpp's `ggml-virtgpu` backend in the egg sends each compute graph over the
+  egg's GPU device; the Metal backend inside Egg Run computes it.
 
-## Proven
+The ready-made egg with all of this in it, and a chat window, is
+[LLaMA Linux](https://github.com/LLaMALinux/ai): `egg run egg/ai`.
 
-Qwen2.5-0.5B-Instruct (Q4_K_M), `-ngl 99` → **real, coherent tokens at ~295–350
-tok/s** on the Apple M5 Max GPU, generated from inside the egg — with the GNOME
-desktop still rendering on Venus *alongside* it (APIR capset 10 coexists with the
-graphics path; the GUI never flinches).
+## What is here
+
+| Program | What it does |
+|---|---|
+| `egg-llm` | a streaming chat in the terminal; the conversation stays in the model's cache, so each turn computes only what is new |
+| `llm-infer` | one prompt in, one answer out, for scripts; `--self-test` checks that the GPU path really computes |
+
+Both are plain Rust with no dependencies. They link the `libllama` that `build.sh` builds
+from llama.cpp at the commit in `llama-version.env`, which is the commit Egg Run's own
+half of the path is built from.
+
+## Run it (in the egg)
+
+```bash
+./build.sh    # install dependencies, build llama.cpp and the two programs
+./test.sh     # download a small model and run the self-test
+./egg-llm     # chat with the model
+```
+
+Keep the model in your home folder: `/tmp` is emptied at every start.
+
+Running `./test.sh` and then `./egg-llm` in the same session needs Egg Run 0.7.7 or later.
+Before that an egg could start one such program per run, and the second one stopped with
+"the API Remoting backend library failed to initialize its backend library".
 
 ## Model choice
 
 Prefer **standard-attention** models (Qwen, Llama, Mistral, Gemma) over
-**linear-attention** ones (Mamba/SSM, Gated Delta Net, GLA, RWKV) at the same
-parameter size. The GPU runs over **APIR**, which remotes one ggml compute graph
-per virtio-gpu round-trip; linear-attention architectures are far more op-dense
-per token, so that per-graph overhead drags their throughput well below a
-standard-attention model of equal size. For best tok/s here, pick standard
-attention.
+**linear-attention** ones (Mamba/SSM, Gated Delta Net, GLA, RWKV) at the same size. Each
+compute graph is one round trip between the egg and the Mac; linear-attention models need
+many more of them for each token, so their speed falls well below a standard-attention
+model of equal size.
 
-## Run it (in the guest)
+## Measured
 
-```bash
-./build.sh    # install dependencies and build
-./test.sh     # test the build
-./egg-llm     # launch the TUI and chat with the model
-```
-
-Keep the model in `~` (persistent) — `/tmp` is wiped on reboot.
+Qwen2.5-0.5B-Instruct (Q4_K_M), every layer on the GPU: 295 to 350 tokens a second on an
+Apple M5 Max, recorded 2026-06-19, with the egg's desktop drawing alongside it.
 
 ---
 
-**EggRun** — hardware-isolated VMs for autonomous workloads. eggrun.ai · a
-Camouflage Networks company.
+**Egg Run** · [eggrun.ai](https://eggrun.ai) · Camouflage Networks, Inc. · Apache-2.0

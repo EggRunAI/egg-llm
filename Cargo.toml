@@ -2,7 +2,7 @@
 name = "llm-infer"
 version = "0.1.0"
 edition = "2021"
-description = "GPU-accelerated LLM inference on the M5 Max (via Vulkan/Venus + llama.cpp), driven from Rust"
+description = "LLM inference on the host Mac's GPU from inside an egg (llama.cpp's ggml-virtgpu backend), driven from Rust"
 
 [[bin]]
 name = "llm-infer"
