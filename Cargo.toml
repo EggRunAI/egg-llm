@@ -1,6 +1,6 @@
 [package]
 name = "llm-infer"
-version = "0.1.0"
+version = "0.8.5"
 edition = "2021"
 description = "LLM inference on the host Mac's GPU from inside an egg (llama.cpp's ggml-virtgpu backend), driven from Rust"
 
